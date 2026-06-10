@@ -7,6 +7,7 @@ CONFIG_FILE="${CONFIG_DIR}/config.env"
 KEY_FILE="${CONFIG_DIR}/id_ed25519"
 KNOWN_HOSTS_FILE="${CONFIG_DIR}/known_hosts"
 RUNTIME_SCRIPT="/usr/local/sbin/vast-ssh-proxyd"
+STATUS_SCRIPT="/usr/local/bin/vast-ssh-proxy-status"
 SERVICE_FILE="/etc/systemd/system/${APP_NAME}.service"
 
 DEFAULT_RELAY_USER="root"
@@ -18,6 +19,10 @@ DEFAULT_VAST_USER="vastai_kaalia"
 DEFAULT_SOCKS_PORT="17080"
 DEFAULT_REDSOCKS_PORT="17081"
 DEFAULT_HEALTH_INTERVAL="5"
+DEFAULT_RELAY_MAX_LATENCY_MS="1500"
+DEFAULT_RELAY_CONNECT_TIMEOUT="3"
+DEFAULT_DEGRADE_FAILS="2"
+DEFAULT_RECOVER_SUCCESSES="3"
 
 usage() {
   cat <<'USAGE'
@@ -41,6 +46,12 @@ Options:
   --socks-port <port>      Local SSH SOCKS listen port. Default: 17080.
   --redsocks-port <port>   Local redsocks listen port. Default: 17081.
   --health-interval <sec>  Runtime health check interval. Default: 5.
+  --relay-max-latency-ms <ms>
+                           Fallback to direct if relay probe exceeds this latency. Default: 1500.
+  --relay-connect-timeout <sec>
+                           Per-probe timeout for relay quality checks. Default: 3.
+  --degrade-fails <n>      Consecutive bad probes before direct fallback. Default: 2.
+  --recover-successes <n>  Consecutive good probes before re-enabling relay. Default: 3.
   --no-start               Install files but do not start the systemd service.
   --uninstall              Stop service and remove installed files/rules.
   -h, --help               Show this help.
@@ -135,7 +146,7 @@ uninstall() {
   log "stopping ${APP_NAME}"
   systemctl disable --now "${APP_NAME}.service" >/dev/null 2>&1 || true
   delete_nft_table
-  rm -f "$SERVICE_FILE" "$RUNTIME_SCRIPT"
+  rm -f "$SERVICE_FILE" "$RUNTIME_SCRIPT" "$STATUS_SCRIPT"
   rm -rf "$CONFIG_DIR"
   systemctl daemon-reload >/dev/null 2>&1 || true
   log "uninstalled"
@@ -147,6 +158,7 @@ install_dependencies() {
   command -v sshpass >/dev/null 2>&1 || packages+=(sshpass)
   command -v redsocks >/dev/null 2>&1 || packages+=(redsocks)
   command -v nft >/dev/null 2>&1 || packages+=(nftables)
+  command -v nc >/dev/null 2>&1 || packages+=(netcat-openbsd)
   command -v curl >/dev/null 2>&1 || packages+=(curl)
 
   if ((${#packages[@]} == 0)); then
@@ -202,6 +214,10 @@ load_config() {
   : "${REDSOCKS_BIND:=127.0.0.1}"
   : "${REDSOCKS_PORT:?missing REDSOCKS_PORT}"
   : "${HEALTH_INTERVAL:=5}"
+  : "${RELAY_MAX_LATENCY_MS:=1500}"
+  : "${RELAY_CONNECT_TIMEOUT:=3}"
+  : "${DEGRADE_FAILS:=2}"
+  : "${RECOVER_SUCCESSES:=3}"
   : "${KEY_FILE:=/etc/${APP_NAME}/id_ed25519}"
   : "${KNOWN_HOSTS_FILE:=/etc/${APP_NAME}/known_hosts}"
 }
@@ -275,6 +291,42 @@ append_unique_ip() {
     [[ "$existing" == "$ip" ]] && return 0
   done
   DISCOVERED_CONTROLLER_IPS+=("$ip")
+}
+
+append_unique_endpoint() {
+  local endpoint="$1" ip port existing
+  ip="${endpoint%:*}"
+  port="${endpoint##*:}"
+  [[ "$ip" != "$endpoint" ]] || return 0
+  valid_ipv4 "$ip" || return 0
+  port_in_controller_list "$port" || return 0
+  for existing in "${DISCOVERED_CONTROLLER_ENDPOINTS[@]:-}"; do
+    [[ "$existing" == "$ip:$port" ]] && return 0
+  done
+  DISCOVERED_CONTROLLER_ENDPOINTS+=("$ip:$port")
+}
+
+discover_controller_endpoints() {
+  local token file
+  DISCOVERED_CONTROLLER_ENDPOINTS=()
+
+  if [[ -r /var/lib/vastai_kaalia/controller_connection ]]; then
+    token="$(tr -d '[:space:]' < /var/lib/vastai_kaalia/controller_connection)"
+    append_unique_endpoint "$token"
+    if ((${#DISCOVERED_CONTROLLER_ENDPOINTS[@]} > 0)); then
+      printf '%s\n' "${DISCOVERED_CONTROLLER_ENDPOINTS[@]}"
+      return 0
+    fi
+  fi
+
+  for file in /var/lib/vastai_kaalia/kaalia.log /var/lib/vastai_kaalia/kaalia.1.log; do
+    [[ -r "$file" ]] || continue
+    while IFS= read -r token; do
+      append_unique_endpoint "$token"
+    done < <(tail -n 10000 "$file" 2>/dev/null | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+' || true)
+  done
+
+  printf '%s\n' "${DISCOVERED_CONTROLLER_ENDPOINTS[@]:-}"
 }
 
 discover_controller_ips() {
@@ -396,6 +448,96 @@ start_ssh() {
   return 1
 }
 
+now_ms() {
+  date +%s%3N
+}
+
+probe_endpoint_via_socks() {
+  local endpoint="$1" ip port start_ms end_ms elapsed_ms
+  ip="${endpoint%:*}"
+  port="${endpoint##*:}"
+  start_ms="$(now_ms)"
+  if timeout "$RELAY_CONNECT_TIMEOUT" nc -x "${SOCKS_BIND}:${SOCKS_PORT}" -X 5 -z -w "$RELAY_CONNECT_TIMEOUT" "$ip" "$port" >/dev/null 2>&1; then
+    end_ms="$(now_ms)"
+    elapsed_ms=$((end_ms - start_ms))
+    QUALITY_MESSAGE="socks ${endpoint} ${elapsed_ms}ms"
+    if (( RELAY_MAX_LATENCY_MS > 0 && elapsed_ms > RELAY_MAX_LATENCY_MS )); then
+      return 1
+    fi
+    return 0
+  fi
+
+  end_ms="$(now_ms)"
+  elapsed_ms=$((end_ms - start_ms))
+  QUALITY_MESSAGE="socks ${endpoint} failed after ${elapsed_ms}ms"
+  return 1
+}
+
+probe_relay_ssh() {
+  local start_ms end_ms elapsed_ms
+  start_ms="$(now_ms)"
+  if timeout "$RELAY_CONNECT_TIMEOUT" ssh \
+    -i "$KEY_FILE" \
+    -p "$RELAY_PORT" \
+    -o BatchMode=yes \
+    -o ConnectTimeout="$RELAY_CONNECT_TIMEOUT" \
+    -o ConnectionAttempts=1 \
+    -o StrictHostKeyChecking=accept-new \
+    -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" \
+    "${RELAY_USER}@${RELAY_IP}" true >/dev/null 2>&1; then
+    end_ms="$(now_ms)"
+    elapsed_ms=$((end_ms - start_ms))
+    QUALITY_MESSAGE="ssh relay ${elapsed_ms}ms"
+    if (( RELAY_MAX_LATENCY_MS > 0 && elapsed_ms > RELAY_MAX_LATENCY_MS )); then
+      return 1
+    fi
+    return 0
+  fi
+
+  end_ms="$(now_ms)"
+  elapsed_ms=$((end_ms - start_ms))
+  QUALITY_MESSAGE="ssh relay failed after ${elapsed_ms}ms"
+  return 1
+}
+
+relay_quality_ok() {
+  local endpoint
+  local -a controller_endpoints=()
+  QUALITY_MESSAGE="quality probe skipped"
+
+  if (( RELAY_MAX_LATENCY_MS == 0 )); then
+    QUALITY_MESSAGE="latency threshold disabled"
+    return 0
+  fi
+
+  if command -v nc >/dev/null 2>&1; then
+    mapfile -t controller_endpoints < <(discover_controller_endpoints)
+    for endpoint in "${controller_endpoints[@]:-}"; do
+      if probe_endpoint_via_socks "$endpoint"; then
+        return 0
+      fi
+    done
+    if ((${#controller_endpoints[@]} > 0)); then
+      return 1
+    fi
+  else
+    QUALITY_MESSAGE="nc missing; falling back to SSH relay probe"
+  fi
+
+  if [[ "$PROXY_SCOPE" == "controller" ]]; then
+    # No controller endpoint has been seen yet. The nft writer will keep the
+    # redirect disabled until a controller IP is discovered.
+    QUALITY_MESSAGE="no controller endpoint discovered"
+    return 0
+  fi
+
+  probe_relay_ssh
+}
+
+nft_enabled() {
+  [[ -f "$NFT_ENABLED_FILE" ]] && nft list table "$NFT_FAMILY" "$NFT_TABLE" >/dev/null 2>&1
+}
+
 write_nft_file() {
   local out_file="$1" uid ip port_expr first_ip=1
   uid="$(vast_uid)"
@@ -500,15 +642,36 @@ healthy() {
 }
 
 main_loop() {
+  local bad_count=0 good_count=0 ever_degraded=0
   mkdir -p "$RUN_DIR"
   trap cleanup INT TERM EXIT
 
   while true; do
-    if start_ssh && start_redsocks && healthy; then
-      enable_nft || disable_nft
+    if start_ssh && start_redsocks && healthy && relay_quality_ok; then
+      bad_count=0
+      good_count=$((good_count + 1))
+      if nft_enabled || (( ever_degraded == 0 || good_count >= RECOVER_SUCCESSES )); then
+        if (( ever_degraded == 1 && good_count >= RECOVER_SUCCESSES )) && ! nft_enabled; then
+          log "relay quality recovered (${QUALITY_MESSAGE}); re-enabling transparent redirect"
+        fi
+        enable_nft || disable_nft
+      fi
     else
-      disable_nft
-      stop_pid_file "$SSH_PID_FILE" "ssh"
+      good_count=0
+      bad_count=$((bad_count + 1))
+      if nft_enabled; then
+        if (( bad_count >= DEGRADE_FAILS )); then
+          log "relay quality degraded (${QUALITY_MESSAGE:-health check failed}); falling back to direct"
+          disable_nft
+          ever_degraded=1
+        fi
+      else
+        disable_nft
+        ever_degraded=1
+      fi
+      if ! healthy; then
+        stop_pid_file "$SSH_PID_FILE" "ssh"
+      fi
     fi
 
     sleep "$HEALTH_INTERVAL"
@@ -516,6 +679,9 @@ main_loop() {
     if ! healthy; then
       disable_nft
       stop_pid_file "$SSH_PID_FILE" "ssh"
+      bad_count=0
+      good_count=0
+      ever_degraded=1
     fi
   done
 }
@@ -559,6 +725,106 @@ EOF
   chmod 0644 "$SERVICE_FILE"
 }
 
+write_status_script() {
+  cat > "$STATUS_SCRIPT" <<'STATUS'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+APP_NAME="vast-ssh-proxy"
+CONFIG_FILE="/etc/${APP_NAME}/config.env"
+
+if [[ ! -r "$CONFIG_FILE" ]]; then
+  echo "status=NOT_INSTALLED"
+  echo "missing_config=$CONFIG_FILE"
+  exit 1
+fi
+
+# shellcheck disable=SC1090
+source "$CONFIG_FILE"
+
+: "${RELAY_IP:=}"
+: "${RELAY_USER:=root}"
+: "${RELAY_PORT:=22}"
+: "${SOCKS_BIND:=127.0.0.1}"
+: "${SOCKS_PORT:=17080}"
+: "${REDSOCKS_PORT:=17081}"
+: "${RELAY_MAX_LATENCY_MS:=1500}"
+: "${RELAY_CONNECT_TIMEOUT:=3}"
+: "${DEGRADE_FAILS:=2}"
+: "${RECOVER_SUCCESSES:=3}"
+: "${HEALTH_INTERVAL:=5}"
+
+now_ms() {
+  date +%s%3N
+}
+
+listen_state() {
+  local port="$1"
+  if ss -H -ltn "sport = :${port}" 2>/dev/null | grep -q .; then
+    echo "yes"
+  else
+    echo "no"
+  fi
+}
+
+controller_endpoint() {
+  if [[ -r /var/lib/vastai_kaalia/controller_connection ]]; then
+    tr -d '[:space:]' < /var/lib/vastai_kaalia/controller_connection
+  fi
+}
+
+probe_relay() {
+  local endpoint="$1" ip port start_ms end_ms elapsed_ms
+  if [[ "$endpoint" != *:* ]]; then
+    echo "relay_probe=SKIPPED no_controller_endpoint"
+    return 0
+  fi
+  if ! command -v nc >/dev/null 2>&1; then
+    echo "relay_probe=SKIPPED nc_missing"
+    return 0
+  fi
+  ip="${endpoint%:*}"
+  port="${endpoint##*:}"
+  start_ms="$(now_ms)"
+  if timeout "$RELAY_CONNECT_TIMEOUT" nc -x "${SOCKS_BIND}:${SOCKS_PORT}" -X 5 -z -w "$RELAY_CONNECT_TIMEOUT" "$ip" "$port" >/dev/null 2>&1; then
+    end_ms="$(now_ms)"
+    elapsed_ms=$((end_ms - start_ms))
+    if (( RELAY_MAX_LATENCY_MS > 0 && elapsed_ms > RELAY_MAX_LATENCY_MS )); then
+      echo "relay_probe=SLOW ${elapsed_ms}ms threshold=${RELAY_MAX_LATENCY_MS}ms endpoint=${endpoint}"
+    else
+      echo "relay_probe=OK ${elapsed_ms}ms threshold=${RELAY_MAX_LATENCY_MS}ms endpoint=${endpoint}"
+    fi
+  else
+    end_ms="$(now_ms)"
+    elapsed_ms=$((end_ms - start_ms))
+    echo "relay_probe=FAILED ${elapsed_ms}ms endpoint=${endpoint}"
+  fi
+}
+
+controller="$(controller_endpoint || true)"
+
+echo "service=$(systemctl is-active ${APP_NAME} 2>/dev/null || true)"
+if nft list table ip vast_ssh_proxy >/dev/null 2>&1; then
+  echo "mode=RELAY_ACTIVE"
+else
+  echo "mode=DIRECT_FALLBACK"
+fi
+echo "relay=${RELAY_USER}@${RELAY_IP}:${RELAY_PORT}"
+echo "controller=${controller}"
+echo "quality_policy=max_latency_ms=${RELAY_MAX_LATENCY_MS} connect_timeout=${RELAY_CONNECT_TIMEOUT}s degrade_fails=${DEGRADE_FAILS} recover_successes=${RECOVER_SUCCESSES} interval=${HEALTH_INTERVAL}s"
+probe_relay "$controller"
+echo "ssh_tunnel=$(ss -Hntp 2>/dev/null | grep -F "${RELAY_IP}:${RELAY_PORT}" | grep -c 'ssh' || true)"
+echo "socks_listen=$(listen_state "$SOCKS_PORT") port=${SOCKS_PORT}"
+echo "redsocks_listen=$(listen_state "$REDSOCKS_PORT") port=${REDSOCKS_PORT}"
+echo
+echo "== recent switch events =="
+journalctl -u "$APP_NAME" --since "30 minutes ago" --no-pager 2>/dev/null |
+  grep -E "quality degraded|quality recovered|enabled .*redirect|disabled transparent" |
+  tail -10 || true
+STATUS
+  chmod 0755 "$STATUS_SCRIPT"
+}
+
 write_config_file() {
   local port_start="$1" port_end="$2"
   local old_umask
@@ -579,6 +845,10 @@ SOCKS_PORT=$(shell_quote "$SOCKS_PORT")
 REDSOCKS_BIND=127.0.0.1
 REDSOCKS_PORT=$(shell_quote "$REDSOCKS_PORT")
 HEALTH_INTERVAL=$(shell_quote "$HEALTH_INTERVAL")
+RELAY_MAX_LATENCY_MS=$(shell_quote "$RELAY_MAX_LATENCY_MS")
+RELAY_CONNECT_TIMEOUT=$(shell_quote "$RELAY_CONNECT_TIMEOUT")
+DEGRADE_FAILS=$(shell_quote "$DEGRADE_FAILS")
+RECOVER_SUCCESSES=$(shell_quote "$RECOVER_SUCCESSES")
 KEY_FILE=$(shell_quote "$KEY_FILE")
 KNOWN_HOSTS_FILE=$(shell_quote "$KNOWN_HOSTS_FILE")
 EOF
@@ -646,6 +916,14 @@ install_client() {
   [[ "$SOCKS_PORT" != "$REDSOCKS_PORT" ]] || die "--socks-port and --redsocks-port must differ"
   [[ "$HEALTH_INTERVAL" =~ ^[0-9]+$ ]] || die "invalid --health-interval: $HEALTH_INTERVAL"
   (( HEALTH_INTERVAL >= 1 && HEALTH_INTERVAL <= 300 )) || die "--health-interval must be between 1 and 300"
+  [[ "$RELAY_MAX_LATENCY_MS" =~ ^[0-9]+$ ]] || die "invalid --relay-max-latency-ms: $RELAY_MAX_LATENCY_MS"
+  (( RELAY_MAX_LATENCY_MS <= 60000 )) || die "--relay-max-latency-ms must be between 0 and 60000"
+  [[ "$RELAY_CONNECT_TIMEOUT" =~ ^[0-9]+$ ]] || die "invalid --relay-connect-timeout: $RELAY_CONNECT_TIMEOUT"
+  (( RELAY_CONNECT_TIMEOUT >= 1 && RELAY_CONNECT_TIMEOUT <= 60 )) || die "--relay-connect-timeout must be between 1 and 60"
+  [[ "$DEGRADE_FAILS" =~ ^[0-9]+$ ]] || die "invalid --degrade-fails: $DEGRADE_FAILS"
+  (( DEGRADE_FAILS >= 1 && DEGRADE_FAILS <= 60 )) || die "--degrade-fails must be between 1 and 60"
+  [[ "$RECOVER_SUCCESSES" =~ ^[0-9]+$ ]] || die "invalid --recover-successes: $RECOVER_SUCCESSES"
+  (( RECOVER_SUCCESSES >= 1 && RECOVER_SUCCESSES <= 60 )) || die "--recover-successes must be between 1 and 60"
   [[ "$PROXY_SCOPE" == "controller" || "$PROXY_SCOPE" == "all" ]] || die "--scope must be controller or all"
   [[ -n "$VAST_USER" ]] || die "--vast-user cannot be empty"
   parse_controller_ports "$CONTROLLER_PORTS"
@@ -664,6 +942,7 @@ install_client() {
   require_cmd ssh-keygen
   require_cmd redsocks
   require_cmd nft
+  require_cmd nc
   require_cmd systemctl
 
   mkdir -p "$CONFIG_DIR"
@@ -679,6 +958,7 @@ install_client() {
   install_public_key
   write_config_file "$port_start" "$port_end"
   write_runtime_script
+  write_status_script
   write_service_file
 
   systemctl daemon-reload
@@ -709,6 +989,10 @@ PORTS="$DEFAULT_PORTS"
 SOCKS_PORT="$DEFAULT_SOCKS_PORT"
 REDSOCKS_PORT="$DEFAULT_REDSOCKS_PORT"
 HEALTH_INTERVAL="$DEFAULT_HEALTH_INTERVAL"
+RELAY_MAX_LATENCY_MS="$DEFAULT_RELAY_MAX_LATENCY_MS"
+RELAY_CONNECT_TIMEOUT="$DEFAULT_RELAY_CONNECT_TIMEOUT"
+DEGRADE_FAILS="$DEFAULT_DEGRADE_FAILS"
+RECOVER_SUCCESSES="$DEFAULT_RECOVER_SUCCESSES"
 NO_START=0
 PORT_START_PARSED=""
 PORT_END_PARSED=""
@@ -778,6 +1062,26 @@ while (($#)); do
     --health-interval)
       [[ $# -ge 2 ]] || die "--health-interval requires a value"
       HEALTH_INTERVAL="$2"
+      shift 2
+      ;;
+    --relay-max-latency-ms)
+      [[ $# -ge 2 ]] || die "--relay-max-latency-ms requires a value"
+      RELAY_MAX_LATENCY_MS="$2"
+      shift 2
+      ;;
+    --relay-connect-timeout)
+      [[ $# -ge 2 ]] || die "--relay-connect-timeout requires a value"
+      RELAY_CONNECT_TIMEOUT="$2"
+      shift 2
+      ;;
+    --degrade-fails)
+      [[ $# -ge 2 ]] || die "--degrade-fails requires a value"
+      DEGRADE_FAILS="$2"
+      shift 2
+      ;;
+    --recover-successes)
+      [[ $# -ge 2 ]] || die "--recover-successes requires a value"
+      RECOVER_SUCCESSES="$2"
       shift 2
       ;;
     --no-start)
